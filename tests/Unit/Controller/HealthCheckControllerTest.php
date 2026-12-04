@@ -20,11 +20,13 @@ use Basilicom\PimcorePluginHealthCheck\Exception\AdminUserActiveException;
 use Basilicom\PimcorePluginHealthCheck\Services\HealthCheckService;
 use Basilicom\PimcorePluginHealthCheck\Severity;
 use Basilicom\PimcorePluginHealthCheck\Tests\Fixtures\Checks\SpyCheck;
+use Basilicom\PimcorePluginHealthCheck\Util\LogThrottle;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use RuntimeException;
+use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 
@@ -290,6 +292,125 @@ class HealthCheckControllerTest extends TestCase
         // verify
         $this->assertSame(Response::HTTP_OK, $response->getStatusCode());
         $this->assertSame('SUCCESS', $response->getContent());
+    }
+
+    #[Test]
+    public function checkAction_answersAnEmpty404ToOtherMethodsWithoutRunningAnyCheck(): void
+    {
+        // prepare
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->exactly(2))->method('notice');
+        $spy        = new SpyCheck();
+        $controller = new HealthCheckController(new HealthCheckService([$spy], self::TIMEOUT_MS), $logger);
+
+        // test
+        $post = $controller->checkAction(Request::create('/health-check-status', 'POST'));
+        $put  = $controller->checkAction(Request::create('/health-check-status', 'PUT'));
+
+        // verify
+        $this->assertSame(Response::HTTP_NOT_FOUND, $post->getStatusCode());
+        $this->assertSame('', $post->getContent());
+        $this->assertSame(Response::HTTP_NOT_FOUND, $put->getStatusCode());
+        $this->assertFalse($spy->wasCalled());
+    }
+
+    #[Test]
+    public function liveAction_answersAnEmpty404ToOtherMethodsAndHeadLikeGet(): void
+    {
+        // prepare
+        $controller = new HealthCheckController(new HealthCheckService([], self::TIMEOUT_MS), $this->createMock(LoggerInterface::class));
+
+        // test
+        $post = $controller->liveAction(Request::create('/health-check-live', 'POST'));
+        $head = $controller->liveAction(Request::create('/health-check-live', 'HEAD'));
+
+        // verify
+        $this->assertSame(Response::HTTP_NOT_FOUND, $post->getStatusCode());
+        $this->assertSame('', $post->getContent());
+        $this->assertSame(Response::HTTP_OK, $head->getStatusCode());
+    }
+
+    #[Test]
+    public function checkAction_rejectsAnEmptyQueryTokenWhenTheConfiguredTokenIsBlank(): void
+    {
+        // prepare
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->once())->method('error');
+        $logger->expects($this->once())->method('notice');
+        $spy        = new SpyCheck();
+        $controller = new HealthCheckController(new HealthCheckService([$spy], self::TIMEOUT_MS), $logger, '');
+
+        // test
+        $response = $controller->checkAction(new Request(['token' => '']));
+
+        // verify
+        $this->assertSame(Response::HTTP_NOT_FOUND, $response->getStatusCode());
+        $this->assertSame('', $response->getContent());
+        $this->assertFalse($spy->wasCalled());
+    }
+
+    #[Test]
+    public function liveAction_rejectsAnEmptyHeaderWhenTheConfiguredTokenIsBlank(): void
+    {
+        // prepare
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->once())->method('error');
+        $controller = new HealthCheckController(new HealthCheckService([], self::TIMEOUT_MS), $logger, " \n");
+
+        // test
+        $response = $controller->liveAction(new Request([], [], [], [], [], ['HTTP_X_HEALTH_CHECK_TOKEN' => '']));
+
+        // verify
+        $this->assertSame(Response::HTTP_NOT_FOUND, $response->getStatusCode());
+        $this->assertSame('', $response->getContent());
+    }
+
+    #[Test]
+    public function checkAction_logsAMisconfiguredTokenAtMostOnceAnHour(): void
+    {
+        // prepare
+        $throttle = new LogThrottle(new ArrayAdapter());
+        $logger   = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->exactly(2))->method('error');
+        $empty = new HealthCheckController(new HealthCheckService([], self::TIMEOUT_MS), $logger, '', $throttle);
+        $short = new HealthCheckController(new HealthCheckService([], self::TIMEOUT_MS), $logger, 'short', $throttle);
+
+        // test
+        foreach ([1, 2, 3] as $ignored) {
+            $empty->checkAction(new Request(['token' => '']));
+            $short->checkAction(new Request(['token' => 'short']));
+        }
+    }
+
+    #[Test]
+    public function checkAction_acceptsATooShortTokenAndLogsAnError(): void
+    {
+        // prepare
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->once())->method('error');
+        $controller = new HealthCheckController(new HealthCheckService([], self::TIMEOUT_MS), $logger, 'short');
+
+        // test
+        $response = $controller->checkAction(new Request([], [], [], [], [], ['HTTP_X_HEALTH_CHECK_TOKEN' => 'short']));
+
+        // verify
+        $this->assertSame(Response::HTTP_OK, $response->getStatusCode());
+        $this->assertSame('SUCCESS', $response->getContent());
+    }
+
+    #[Test]
+    public function checkAction_acceptsATokenWithATrailingNewlineFromASecretsFile(): void
+    {
+        // prepare
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->never())->method('error');
+        $controller = new HealthCheckController(new HealthCheckService([], self::TIMEOUT_MS), $logger, self::TOKEN . "\n");
+
+        // test
+        $response = $controller->checkAction(new Request([], [], [], [], [], ['HTTP_X_HEALTH_CHECK_TOKEN' => self::TOKEN]));
+
+        // verify
+        $this->assertSame(Response::HTTP_OK, $response->getStatusCode());
     }
 
     #[Test]

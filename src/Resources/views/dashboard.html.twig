@@ -16,6 +16,7 @@
         .head { display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; margin-bottom:20px; }
         h1 { margin:0; font-size:40px; line-height:1.1; letter-spacing:-.02em; }
         .meta { margin:4px 0 0; font-size:13px; color:var(--muted); }
+        .stale { display:inline-block; margin:8px 0 0; padding:6px 10px; border-radius:6px; font-size:13px; background:var(--warning-bg); color:var(--warning-fg); }
         .toggle { position:absolute; opacity:0; pointer-events:none; }
         .toggle-label { display:inline-flex; align-items:center; gap:8px; padding:9px 18px; border-radius:6px; background:var(--accent); color:#fff; font-weight:600; cursor:pointer; user-select:none; }
         .toggle-label:hover { filter:brightness(.94); }
@@ -55,6 +56,9 @@
                     &middot; overall: {{ overall.label }}
                     &middot; {% for status, count in summary %}{{ count }} {{ status }}{% if not loop.last %}, {% endif %}{% endfor %}
                 </p>
+                {% if stale %}
+                    <p class="stale">This run is more than a day old. Pimcore's maintenance job does not seem to run it.</p>
+                {% endif %}
             {% endif %}
         </div>
         <label class="toggle-label" for="health-check-details">&#9432; Details</label>
@@ -86,7 +90,7 @@
                 </tr>
             {% else %}
                 <tr><td class="empty" colspan="3">
-                    {% if run %}No check is active.{% else %}No audit run has been stored yet. Run <code>bin/console basilicom:health-check:audit</code> (ideally from cron).{% endif %}
+                    {% if run %}No check is active.{% else %}No audit run has been stored yet. Pimcore's maintenance job runs one within the hour, or run <code>bin/console basilicom:health-check:audit</code>.{% endif %}
                 </td></tr>
             {% endfor %}
             </tbody>

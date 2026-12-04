@@ -40,26 +40,59 @@ final readonly class LogFileErrorsCheck extends AbstractReportingCheck
 
     public function label(): string
     {
-        return 'Log File Errors (prod.log & php.log)';
+        return 'Log File Errors';
     }
 
     protected function examine(): Report
     {
-        $total   = 0;
-        $details = [];
+        // without the execute bit a directory lists its files but every one of them looks missing
+        if (!is_dir($this->logDirectory) || !is_readable($this->logDirectory) || !is_executable($this->logDirectory)) {
+            return Report::notAvailable('The log directory is missing or not readable.');
+        }
+
+        $total      = 0;
+        $details    = [];
+        $read       = false;
+        $unreadable = false;
 
         foreach ($this->files as $file) {
             $path = rtrim($this->logDirectory, '/') . '/' . ltrim($file, '/');
 
-            if (!is_file($path) || !is_readable($path)) {
-                $details[$file] = 'File not found or not readable';
+            // Monolog creates a log file with its first entry, and Pimcore's maintenance renames
+            // it daily: a missing file usually means no error since then
+            if (!file_exists($path) && !is_link($path)) {
+                $details[$file] = 'not written yet';
 
                 continue;
             }
 
+            // a link to a stream such as stderr, or one that points nowhere, cannot be counted
+            if (!is_file($path)) {
+                $details[$file] = 'not a regular file';
+                $unreadable     = true;
+
+                continue;
+            }
+
+            if (!is_readable($path)) {
+                $details[$file] = 'not readable';
+                $unreadable     = true;
+
+                continue;
+            }
+
+            $read           = true;
             $count          = $this->countRecentErrors($path);
             $details[$file] = $count;
             $total += $count;
+        }
+
+        $data = ['total_errors' => $total, 'lookback_hours' => $this->lookbackHours, 'files' => $details];
+
+        if (!$read) {
+            return $unreadable
+                ? Report::notAvailable('The configured log files cannot be read.', ['files' => $details])
+                : Report::ok('No error log written yet.', $data);
         }
 
         return Report::graded(
@@ -67,7 +100,7 @@ final readonly class LogFileErrorsCheck extends AbstractReportingCheck
             $this->warningThreshold,
             $this->failureThreshold,
             sprintf('Found %d errors in log files in the last %d hours.', $total, $this->lookbackHours),
-            ['total_errors' => $total, 'lookback_hours' => $this->lookbackHours, 'files' => $details]
+            $data
         );
     }
 
@@ -89,7 +122,8 @@ final readonly class LogFileErrorsCheck extends AbstractReportingCheck
             }
 
             while (($line = fgets($handle)) !== false) {
-                if (preg_match('/\[(\d{4}-\d{2}-\d{2}[\sT]\d{2}:\d{2}:\d{2})/', $line, $matches) !== 1) {
+                // Monolog writes [2026-11-23T10:00:00.000000+00:00], PHP's own error log [23-Nov-2026 10:00:00 UTC]
+                if (preg_match('/\[(\d{4}-\d{2}-\d{2}[\sT]\d{2}:\d{2}:\d{2}|\d{2}-[A-Za-z]{3}-\d{4} \d{2}:\d{2}:\d{2}(?: [^\]]+)?)/', $line, $matches) !== 1) {
                     continue;
                 }
 

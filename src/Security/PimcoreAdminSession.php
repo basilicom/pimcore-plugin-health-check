@@ -22,9 +22,13 @@ final readonly class PimcoreAdminSession implements AdminSessionInterface
     public function isAdmin(Request $request): bool
     {
         try {
+            if (PendingTwoFactor::isPending($request)) {
+                return false;
+            }
+
             return Authentication::authenticateSession($request)?->isAdmin() === true;
         } catch (Throwable) {
-            // no session, no admin firewall on this route, or Pimcore not booted - all mean "no"
+            // no session, a failing session storage, no admin firewall on this route, or Pimcore not booted - all mean "no"
             return false;
         }
     }

@@ -87,7 +87,7 @@ class ConfigurationTest extends TestCase
                         'failure_below_percent' => 5,
                     ],
                     'https_connection' => [
-                        'enabled' => true,
+                        'enabled' => false,
                     ],
                     'app_environment' => [
                         'enabled'     => true,
@@ -177,7 +177,7 @@ class ConfigurationTest extends TestCase
                     ],
                     'log_file_errors' => [
                         'enabled'           => true,
-                        'files'             => ['prod.log', 'php.log'],
+                        'files'             => ['%kernel.environment%-error.log'],
                         'lookback_hours'    => 24,
                         'max_bytes'         => 5242880,
                         'warning_threshold' => 10,

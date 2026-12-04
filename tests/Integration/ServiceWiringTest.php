@@ -13,6 +13,8 @@ declare(strict_types=1);
 
 namespace Basilicom\PimcorePluginHealthCheck\Tests\Integration;
 
+use Basilicom\PimcorePluginHealthCheck\Audit\AuditMaintenanceTask;
+use Basilicom\PimcorePluginHealthCheck\Audit\AuditRunner;
 use Basilicom\PimcorePluginHealthCheck\Checks\AdminUserCheck;
 use Basilicom\PimcorePluginHealthCheck\Checks\AssetStorageCheck;
 use Basilicom\PimcorePluginHealthCheck\Checks\CacheCheck;
@@ -43,6 +45,8 @@ use Symfony\Component\Console\Command\Command as ConsoleCommand;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Definition;
 use Symfony\Component\HttpFoundation\RequestStack;
+use Symfony\Component\Lock\LockFactory;
+use Symfony\Component\Lock\Store\InMemoryStore;
 use Twig\Environment;
 
 class ServiceWiringTest extends TestCase
@@ -158,6 +162,7 @@ class ServiceWiringTest extends TestCase
         $this->assertFalse($container->get(AssetStorageCheck::class)->isActive());
         $this->assertFalse($container->get(PendingMigrationsCheck::class)->isActive());
         $this->assertFalse($container->get(DiskSpaceCheck::class)->isActive());
+        $this->assertFalse($container->get(HttpsConnectionCheck::class)->isActive());
         $this->assertTrue($container->get(AdminUserCheck::class)->isActive());
     }
 
@@ -340,6 +345,22 @@ class ServiceWiringTest extends TestCase
     }
 
     #[Test]
+    public function theAuditMaintenanceTaskIsTaggedForPimcoreMaintenance(): void
+    {
+        // prepare
+        $container = $this->buildContainer();
+
+        // test
+        $container->compile();
+
+        // verify
+        $tags = $container->findTaggedServiceIds('pimcore.maintenance.task');
+        $this->assertSame([['type' => 'basilicom_health_check_audit']], $tags[AuditMaintenanceTask::class] ?? null);
+        $this->assertInstanceOf(AuditMaintenanceTask::class, $container->get(AuditMaintenanceTask::class));
+        $this->assertInstanceOf(AuditRunner::class, $container->get(AuditRunner::class));
+    }
+
+    #[Test]
     public function theDirectoryParametersFollowTheProjectDirectory(): void
     {
         // prepare
@@ -372,6 +393,8 @@ class ServiceWiringTest extends TestCase
                 ApiController::class,
                 HealthCheckCommand::class,
                 AuditCommand::class,
+                AuditRunner::class,
+                AuditMaintenanceTask::class,
             ]
         );
         foreach ($ids as $id) {
@@ -404,6 +427,8 @@ class ServiceWiringTest extends TestCase
         $container->set('doctrine.migrations.dependency_factory', $this->createMock(DependencyFactory::class));
 
         $container->setDefinition('pimcore.cache.pool', new Definition(ArrayAdapter::class));
+        $container->setDefinition('cache.app', new Definition(ArrayAdapter::class));
+        $container->setDefinition(LockFactory::class, new Definition(LockFactory::class, [new Definition(InMemoryStore::class)]));
         $container->setDefinition('logger', new Definition(NullLogger::class));
 
         // mirrors FrameworkBundle's own autoconfiguration, absent here since only this bundle's extension loads
