@@ -37,6 +37,6 @@ final readonly class PimcoreVersionCheck extends AbstractReportingCheck
             return Report::notAvailable('Could not determine the Pimcore version (n/a)');
         }
 
-        return Report::ok(sprintf('The system is running on Pimcore v%s', $version), ['version' => $version, 'major' => Version::getMajorVersion()]);
+        return Report::ok(sprintf('The system is running on Pimcore v%s', $version), ['version' => $version]);
     }
 }

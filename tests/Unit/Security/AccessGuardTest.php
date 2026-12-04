@@ -15,8 +15,11 @@ namespace Basilicom\PimcorePluginHealthCheck\Tests\Unit\Security;
 
 use Basilicom\PimcorePluginHealthCheck\Security\AccessGuard;
 use Basilicom\PimcorePluginHealthCheck\Security\AdminSessionInterface;
+use Basilicom\PimcorePluginHealthCheck\Util\LogThrottle;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
+use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\HttpFoundation\Request;
 
 class AccessGuardTest extends TestCase
@@ -24,7 +27,7 @@ class AccessGuardTest extends TestCase
     private const string KEY = 'a-valid-api-key-of-16-chars-or-more';
 
     #[Test]
-    public function isGranted_acceptsTheCorrectHeaderKeyWithoutTouchingTheSession(): void
+    public function grantsApiAccess_acceptsTheCorrectHeaderKeyWithoutTouchingTheSession(): void
     {
         // prepare
         $session = $this->createMock(AdminSessionInterface::class);
@@ -34,11 +37,11 @@ class AccessGuardTest extends TestCase
         $request->headers->set(AccessGuard::API_KEY_HEADER, self::KEY);
 
         // test / verify
-        $this->assertTrue($guard->isGranted($request));
+        $this->assertTrue($guard->grantsApiAccess($request));
     }
 
     #[Test]
-    public function isGranted_neverReadsTheKeyFromTheQueryString(): void
+    public function grantsApiAccess_neverReadsTheKeyFromTheQueryString(): void
     {
         // prepare
         $session = $this->createMock(AdminSessionInterface::class);
@@ -46,11 +49,11 @@ class AccessGuardTest extends TestCase
         $guard = new AccessGuard($session, self::KEY);
 
         // test / verify
-        $this->assertFalse($guard->isGranted(new Request(['api_key' => self::KEY])));
+        $this->assertFalse($guard->grantsApiAccess(new Request(['api_key' => self::KEY])));
     }
 
     #[Test]
-    public function isGranted_fallsBackToTheAdminSessionForAWrongOrMissingKey(): void
+    public function grantsApiAccess_fallsBackToTheAdminSessionForAWrongOrMissingKey(): void
     {
         // prepare
         $session = $this->createMock(AdminSessionInterface::class);
@@ -60,24 +63,24 @@ class AccessGuardTest extends TestCase
         $request->headers->set(AccessGuard::API_KEY_HEADER, 'wrong');
 
         // test / verify
-        $this->assertTrue($guard->isGranted($request));
-        $this->assertTrue($guard->isGranted(new Request()));
+        $this->assertTrue($guard->grantsApiAccess($request));
+        $this->assertTrue($guard->grantsApiAccess(new Request()));
     }
 
     #[Test]
-    public function isGranted_isFalseWithoutKeyAndWithoutAdminSession(): void
+    public function grantsApiAccess_isFalseWithoutKeyAndWithoutAdminSession(): void
     {
         // prepare
         $session = $this->createMock(AdminSessionInterface::class);
         $session->method('isAdmin')->willReturn(false);
 
         // test / verify
-        $this->assertFalse((new AccessGuard($session, self::KEY))->isGranted(new Request()));
-        $this->assertFalse((new AccessGuard($session, null))->isGranted(new Request()));
+        $this->assertFalse((new AccessGuard($session, self::KEY))->grantsApiAccess(new Request()));
+        $this->assertFalse((new AccessGuard($session, null))->grantsApiAccess(new Request()));
     }
 
     #[Test]
-    public function isGranted_ignoresTheHeaderWhenNoKeyIsConfigured(): void
+    public function grantsApiAccess_ignoresTheHeaderWhenNoKeyIsConfigured(): void
     {
         // prepare
         $session = $this->createMock(AdminSessionInterface::class);
@@ -86,6 +89,96 @@ class AccessGuardTest extends TestCase
         $request->headers->set(AccessGuard::API_KEY_HEADER, 'anything');
 
         // test / verify
-        $this->assertFalse((new AccessGuard($session, null))->isGranted($request));
+        $this->assertFalse((new AccessGuard($session, null))->grantsApiAccess($request));
+    }
+
+    #[Test]
+    public function grantsDashboardAccess_acceptsTheAdminSessionOnlyAndIgnoresTheKey(): void
+    {
+        // prepare
+        $admin = $this->createMock(AdminSessionInterface::class);
+        $admin->method('isAdmin')->willReturn(true);
+        $nobody = $this->createMock(AdminSessionInterface::class);
+        $nobody->method('isAdmin')->willReturn(false);
+        $request = new Request();
+        $request->headers->set(AccessGuard::API_KEY_HEADER, self::KEY);
+
+        // test / verify
+        $this->assertTrue((new AccessGuard($admin, self::KEY))->grantsDashboardAccess(new Request()));
+        $this->assertFalse((new AccessGuard($nobody, self::KEY))->grantsDashboardAccess($request));
+    }
+
+    #[Test]
+    public function grantsApiAccess_rejectsAnyHeaderWhenTheConfiguredKeyIsBlank(): void
+    {
+        // prepare
+        $session = $this->createMock(AdminSessionInterface::class);
+        $session->method('isAdmin')->willReturn(false);
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->once())->method('error');
+        $request = new Request();
+        $request->headers->set(AccessGuard::API_KEY_HEADER, '');
+
+        // test / verify
+        $this->assertFalse((new AccessGuard($session, '', $logger))->grantsApiAccess($request));
+    }
+
+    #[Test]
+    public function grantsApiAccess_rejectsTheMatchingHeaderWhenTheConfiguredKeyIsTooShort(): void
+    {
+        // prepare
+        $session = $this->createMock(AdminSessionInterface::class);
+        $session->method('isAdmin')->willReturn(false);
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->once())->method('error');
+        $request = new Request();
+        $request->headers->set(AccessGuard::API_KEY_HEADER, 'short');
+
+        // test / verify
+        $this->assertFalse((new AccessGuard($session, 'short', $logger))->grantsApiAccess($request));
+    }
+
+    #[Test]
+    public function grantsApiAccess_logsAnUnusableKeyAtMostOnceAnHour(): void
+    {
+        // prepare
+        $session = $this->createMock(AdminSessionInterface::class);
+        $session->method('isAdmin')->willReturn(false);
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->once())->method('error');
+        $guard   = new AccessGuard($session, 'short', $logger, new LogThrottle(new ArrayAdapter()));
+        $request = new Request();
+        $request->headers->set(AccessGuard::API_KEY_HEADER, 'short');
+
+        // test
+        foreach ([1, 2, 3] as $ignored) {
+            $this->assertFalse($guard->grantsApiAccess($request));
+        }
+    }
+
+    #[Test]
+    public function grantsApiAccess_staysQuietAboutAnUnusableKeyWhenNoHeaderIsPresented(): void
+    {
+        // prepare
+        $session = $this->createMock(AdminSessionInterface::class);
+        $session->method('isAdmin')->willReturn(true);
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->never())->method('error');
+
+        // test / verify
+        $this->assertTrue((new AccessGuard($session, '', $logger))->grantsApiAccess(new Request()));
+    }
+
+    #[Test]
+    public function grantsApiAccess_trimsTheConfiguredKey(): void
+    {
+        // prepare
+        $session = $this->createMock(AdminSessionInterface::class);
+        $session->method('isAdmin')->willReturn(false);
+        $request = new Request();
+        $request->headers->set(AccessGuard::API_KEY_HEADER, self::KEY);
+
+        // test / verify
+        $this->assertTrue((new AccessGuard($session, self::KEY . "\n"))->grantsApiAccess($request));
     }
 }

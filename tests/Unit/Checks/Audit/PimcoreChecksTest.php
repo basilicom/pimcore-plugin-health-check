@@ -35,6 +35,8 @@ class PimcoreChecksTest extends TestCase
         // verify
         $this->assertSame(Severity::Ok, $report->severity);
         $this->assertMatchesRegularExpression('/^The system is running on Pimcore v\d/', $report->message);
+        // a number in data would reach the API, which carries counts only
+        $this->assertSame(['version'], array_keys($report->data));
     }
 
     #[Test]
