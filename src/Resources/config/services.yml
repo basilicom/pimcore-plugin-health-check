@@ -403,12 +403,32 @@ services:
     Basilicom\PimcorePluginHealthCheck\Audit\SettingsStoreRunStore: ~
     Basilicom\PimcorePluginHealthCheck\Audit\RunStoreInterface: '@Basilicom\PimcorePluginHealthCheck\Audit\SettingsStoreRunStore'
 
+    Basilicom\PimcorePluginHealthCheck\Audit\AuditRunner:
+        arguments:
+            $coreService: '@Basilicom\PimcorePluginHealthCheck\Services\HealthCheckService'
+            $auditService: '@basilicom.health_check.audit_service'
+            $auditTimeoutMilliseconds: '%pimcore_plugin_health_check.audit.timeout_ms%'
+
+    Basilicom\PimcorePluginHealthCheck\Audit\AuditMaintenanceTask:
+        arguments:
+            $enabled: '%pimcore_plugin_health_check.dashboard.enabled%'
+        tags:
+            - { name: pimcore.maintenance.task, type: basilicom_health_check_audit }
+
     Basilicom\PimcorePluginHealthCheck\Security\PimcoreAdminSession: ~
     Basilicom\PimcorePluginHealthCheck\Security\AdminSessionInterface: '@Basilicom\PimcorePluginHealthCheck\Security\PimcoreAdminSession'
+
+    # cache.app is Pimcore's cache unless the project configures it otherwise; servers sharing it share the throttle
+    Basilicom\PimcorePluginHealthCheck\Util\LogThrottle:
+        arguments:
+            $cache: '@cache.app'
 
     Basilicom\PimcorePluginHealthCheck\Security\AccessGuard:
         arguments:
             $apiKey: '%pimcore_plugin_health_check.dashboard.api_key%'
+            $logger: '@logger'
+        tags:
+            - { name: monolog.logger, channel: health_check }
 
     #
     # Commands
@@ -417,10 +437,7 @@ services:
         arguments:
             $token: '%pimcore_plugin_health_check.token%'
 
-    Basilicom\PimcorePluginHealthCheck\Command\AuditCommand:
-        arguments:
-            $coreService: '@Basilicom\PimcorePluginHealthCheck\Services\HealthCheckService'
-            $auditService: '@basilicom.health_check.audit_service'
+    Basilicom\PimcorePluginHealthCheck\Command\AuditCommand: ~
 
     #
     # Controllers
@@ -439,10 +456,16 @@ services:
         arguments:
             $twig: '@twig'
             $enabled: '%pimcore_plugin_health_check.dashboard.enabled%'
-        tags: ['controller.service_arguments']
+            $logger: '@logger'
+        tags:
+            - { name: monolog.logger, channel: health_check }
+            - 'controller.service_arguments'
 
     Basilicom\PimcorePluginHealthCheck\Controller\ApiController:
         public: true
         arguments:
             $enabled: '%pimcore_plugin_health_check.dashboard.enabled%'
-        tags: ['controller.service_arguments']
+            $logger: '@logger'
+        tags:
+            - { name: monolog.logger, channel: health_check }
+            - 'controller.service_arguments'

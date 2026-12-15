@@ -13,9 +13,12 @@ declare(strict_types=1);
 
 namespace Basilicom\PimcorePluginHealthCheck\Controller;
 
+use Basilicom\PimcorePluginHealthCheck\Security\SharedSecret;
 use Basilicom\PimcorePluginHealthCheck\Services\CheckResult;
 use Basilicom\PimcorePluginHealthCheck\Services\HealthCheckService;
+use Basilicom\PimcorePluginHealthCheck\Util\LogThrottle;
 use Psr\Log\LoggerInterface;
+use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\Routing\Attribute\Route;
@@ -29,19 +32,23 @@ final readonly class HealthCheckController
         private HealthCheckService $healthCheckService,
         private LoggerInterface $logger,
         private ?string $token = null,
+        private LogThrottle $logThrottle = new LogThrottle(new ArrayAdapter()),
     ) {
     }
 
     #[Route(
         path: '/health-check-status', // naming to not collide with other routes
         name: 'health_check_status',
-        methods: ['GET', 'HEAD'],
     )]
     public function checkAction(Request $request): Response
     {
+        if (!self::isRead($request)) {
+            return $this->reject('method not allowed');
+        }
+
         // before any check runs, so an anonymous caller cannot make the server do the work
         if (!$this->isAuthorised($request)) {
-            return $this->reject();
+            return $this->reject('missing or wrong token');
         }
 
         // ties this response to its log entries, which hold the actual reason
@@ -86,23 +93,31 @@ final readonly class HealthCheckController
     #[Route(
         path: '/health-check-live',
         name: 'health_check_live',
-        methods: ['GET', 'HEAD'],
     )]
     public function liveAction(Request $request): Response
     {
+        if (!self::isRead($request)) {
+            return $this->reject('method not allowed');
+        }
+
         if (!$this->isAuthorised($request)) {
-            return $this->reject();
+            return $this->reject('missing or wrong token');
         }
 
         return $this->plainText('SUCCESS', Response::HTTP_OK);
     }
 
-    private function reject(): Response
+    private function reject(string $reason): Response
     {
-        $this->logger->notice('Health check request rejected: missing or wrong token.');
+        $this->logger->notice(sprintf('Health check request rejected: %s.', $reason));
 
-        // a 404 is indistinguishable from an unknown route, a 401 would confirm the endpoint
+        // a 404 is indistinguishable from an unknown route, a 401 or a 405 would confirm the endpoint
         return $this->plainText('', Response::HTTP_NOT_FOUND);
+    }
+
+    private static function isRead(Request $request): bool
+    {
+        return in_array($request->getMethod(), ['GET', 'HEAD'], true);
     }
 
     private function isAuthorised(Request $request): bool
@@ -111,11 +126,24 @@ final readonly class HealthCheckController
             return true;
         }
 
+        if (SharedSecret::isBlank($this->token)) {
+            if ($this->logThrottle->allows('token_empty')) {
+                $this->logger->error('The health check token is configured but empty; the endpoint answers 404 to every request.');
+            }
+
+            return false;
+        }
+
+        // a short token still opens the endpoint: refusing it would take the node out of the load balancer
+        if (SharedSecret::isTooShort($this->token) && $this->logThrottle->allows('token_short')) {
+            $this->logger->error(sprintf('The health check token is shorter than %d characters.', SharedSecret::MIN_LENGTH));
+        }
+
         // query->get() throws BadRequestException on ?token[]=x, which the kernel turns into a 400
         // and would confirm the route exists; all() returns the raw value and never throws
         $presented = $request->headers->get(self::TOKEN_HEADER) ?? $request->query->all()['token'] ?? null;
 
-        return is_string($presented) && hash_equals($this->token, $presented);
+        return is_string($presented) && hash_equals(trim($this->token), $presented);
     }
 
     private function plainText(string $body, int $status): Response

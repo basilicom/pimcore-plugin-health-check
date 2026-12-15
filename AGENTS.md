@@ -13,9 +13,11 @@ always answers `SUCCESS`.
 
 The inventory face: `bin/console basilicom:health-check:audit` runs the core checks plus the
 **audit checks** (tag `basilicom.health_check.audit`, `Checks/Audit/*`) and stores the result in
-Pimcore's settings store. `GET /health-check` (the System Health Status page) and
-`GET /health-check/api` render that stored run for a logged in Pimcore admin or a caller with the
-API key. They never run a check.
+Pimcore's settings store; Pimcore's maintenance job does the same hourly through
+`Audit\AuditMaintenanceTask`. `GET /health-check` (the System Health Status page) renders that
+stored run for a logged in Pimcore admin, `GET /health-check/api` its statuses and numbers for such
+an admin or a caller with the API key. The dashboard never runs a check; the API runs the audit only
+when no run is stored or the stored one is older than a day.
 
 There is no Studio frontend. The dashboard is a plain HTML page with inline CSS at its own route.
 
@@ -39,13 +41,19 @@ There is no Studio frontend. The dashboard is a plain HTML page with inline CSS 
 - **Checks must be side-effect free and safe to run in parallel.** A monitor polls every minute,
   often from several probes at once. Probe files and cache keys therefore carry a random suffix —
   a fixed name lets two concurrent requests delete each other's probe and report a false outage.
-- **The dashboard and the API never run a check.** They read what `basilicom:health-check:audit`
-  stored. A page view costs one settings-store read. Anything that sizes a directory, counts a
-  table, shells out or leaves the host belongs to the audit group and runs from cron.
-- **The dashboard and the API are never public.** Admin session (the admin flag, not
-  `ROLE_PIMCORE_USER`) or the `X-Health-Check-Api-Key` header, checked in `Security\AccessGuard`.
-  Unauthorised is 404 with an empty body, the same as the monitoring endpoint. The key is a
-  separate secret from `token` and is never read from the query string.
+- **The dashboard never runs a check, the API only for a missing or day-old run.** Both read the
+  stored audit run; a page view costs one settings-store read. Anything that sizes a directory,
+  counts a table, shells out or leaves the host belongs to the audit group and runs in an audit run:
+  from Pimcore maintenance, at most hourly, or from `basilicom:health-check:audit`. All of them go
+  through `Audit\AuditRunner`. Its locks keep the runs of the maintenance task and the API apart
+  and let each start at most one attempt an hour, failed or cut short ones included; the console
+  command takes no lock.
+- **The dashboard and the API are never public.** The dashboard needs the admin session (the
+  admin flag, not `ROLE_PIMCORE_USER`, second factor completed); the API also accepts the
+  `X-Health-Check-Api-Key` header and returns statuses and numbers only, never messages or other
+  values. Both checked in `Security\AccessGuard`. Unauthorised is 404 with an empty body, the same
+  as the monitoring endpoint. The key is a separate secret from `token` and is never read from the
+  query string.
 - **An audit failure is a red row, not a dropped node.** The monitoring endpoint never sees audit
   results, so `Severity::Failure` in `Checks/Audit/*` means "needs attention now" and is labelled
   `check_result_critical`. The "resource pressure is a warning" rule below applies to core checks,
@@ -111,14 +119,14 @@ There is no Studio frontend. The dashboard is a plain HTML page with inline CSS 
 - `Controller/HealthCheckController` — the monitoring routes, maps exceptions to the response
 - `Controller/DashboardController`, `Controller/ApiController` — render the stored audit run
 - `Command/HealthCheckCommand` — the core checks with reasons, for a shell
-- `Command/AuditCommand` — runs core + audit checks, stores the run
+- `Command/AuditCommand` — runs core + audit checks, stores the run, through `Audit\AuditRunner`
 - `Services/HealthCheckService` — runs tagged checks in priority order; two instances, one per tag
 - `Services/CheckResult` — one result; `Services/EndOfLifeDateClient` — cached endoflife.date lookups
 - `Checks/*` — core checks implementing `CheckInterface`
 - `Checks/Report`, `Checks/ReportingCheckInterface`, `Checks/AbstractReportingCheck` — the
   reporting contract
 - `Checks/Audit/*` — the audit checks
-- `Audit/*` — `StoredRun` and the run store
+- `Audit/*` — `StoredRun`, the run store, `AuditRunner` and the maintenance task
 - `Security/*` — `AccessGuard` and the admin session lookup
 - `Util/*` — byte formatting, `du`-based directory sizing
 - `Exception/*` — one subclass of `AbstractHealthCheckException` per failure mode
@@ -171,10 +179,9 @@ it is what catches an API that moved or disappeared between the supported lines.
   therefore tests the cache backend rather than Pimcore's runtime cache flag — which is the point,
   but it also means a pool fronted by an in-memory adapter can answer the read from memory and hide
   a dead backend.
-- `RobotsTxtCheck` only rejects a bare `Disallow: /` line. It does not parse user-agent groups, so
-  a `Disallow: /` that applies to one crawler only still fails the check. It also cannot tell which
-  site a request would resolve to, so it rejects a `Disallow: /` configured for any of them, and a
-  project that configures robots.txt for some sites only passes on the strength of the others.
+- `RobotsTxtCheck` only rejects a bare `Disallow: /` in the `User-agent: *` group. It cannot tell
+  which site a request would resolve to, so it rejects a `Disallow: /` configured for any of them,
+  and a project that configures robots.txt for some sites only passes on the strength of the others.
 - **The response time is still weakly correlated with what failed.** The body is opaque and every
   check now runs on every request, so the *ordering* signal is gone, and `timeout_ms` bounds the
   range. But a failing check takes a different amount of time than a passing one, and that remains
@@ -205,7 +212,9 @@ it is what catches an API that moved or disappeared between the supported lines.
   Pimcore 11+ keeps no file size in the `assets` table.
 - **`PimcoreAdminSession` calls `Pimcore\Tool\Authentication::authenticateSession()`**, a static
   Pimcore helper, behind `Security\AdminSessionInterface` so everything above it is testable. It
-  is the one place that reads Pimcore state statically; do not add a second.
+  is the one place that reads Pimcore state statically; do not add a second. Older Pimcore releases
+  accept a login whose second factor is still pending there, so `Security\PendingTwoFactor` rejects
+  those first, by the class name of the stored token.
 - **`PimcoreConfigurationCheck` and the plain core checks show no message on a green row.** Their
   contract is `check(): void`; the dashboard prints `—`. Converting them to reporting checks was
   deliberately left out of 2.1 to keep the monitoring path untouched.

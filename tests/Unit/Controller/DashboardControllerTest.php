@@ -23,6 +23,7 @@ use Basilicom\PimcorePluginHealthCheck\Tests\Fixtures\InMemoryRunStore;
 use DateTimeImmutable;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
 use Symfony\Component\HttpFoundation\Request;
 use Twig\Environment;
 use Twig\Loader\FilesystemLoader;
@@ -76,6 +77,22 @@ class DashboardControllerTest extends TestCase
     }
 
     #[Test]
+    public function dashboardAction_pointsOutARunOlderThanADayWithoutRunningAnyCheck(): void
+    {
+        // prepare
+        $old   = new StoredRun(new DateTimeImmutable('-25 hours'), [new CheckResult('Basilicom\\PimcorePluginHealthCheck\\Checks\\DatabaseAccessibleCheck')]);
+        $fresh = new StoredRun(new DateTimeImmutable('-23 hours'), [new CheckResult('Basilicom\\PimcorePluginHealthCheck\\Checks\\DatabaseAccessibleCheck')]);
+
+        // test
+        $stale   = (string)(new DashboardController(new InMemoryRunStore($old), $this->guard(true), $this->twig(), true))->dashboardAction(new Request())->getContent();
+        $current = (string)(new DashboardController(new InMemoryRunStore($fresh), $this->guard(true), $this->twig(), true))->dashboardAction(new Request())->getContent();
+
+        // verify
+        $this->assertStringContainsString('more than a day old', $stale);
+        $this->assertStringNotContainsString('more than a day old', $current);
+    }
+
+    #[Test]
     public function dashboardAction_explainsHowToProduceAFirstRunWhenNothingIsStored(): void
     {
         // test
@@ -84,6 +101,56 @@ class DashboardControllerTest extends TestCase
         // verify
         $this->assertSame(200, $response->getStatusCode());
         $this->assertStringContainsString('basilicom:health-check:audit', (string)$response->getContent());
+    }
+
+    #[Test]
+    public function dashboardAction_answersAnEmpty404ToOtherMethodsAndLogsIt(): void
+    {
+        // prepare
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->exactly(2))->method('notice')->with('Health check dashboard request rejected.');
+        $controller = new DashboardController(new InMemoryRunStore(), $this->guard(true), $this->twig(), true, $logger);
+
+        // test
+        $post = $controller->dashboardAction(Request::create('/health-check', 'POST'));
+        $put  = $controller->dashboardAction(Request::create('/health-check', 'PUT'));
+
+        // verify
+        $this->assertSame(404, $post->getStatusCode());
+        $this->assertSame('', $post->getContent());
+        $this->assertSame(404, $put->getStatusCode());
+    }
+
+    #[Test]
+    public function dashboardAction_answers404ToTheApiKey(): void
+    {
+        // prepare
+        $session = $this->createMock(AdminSessionInterface::class);
+        $session->method('isAdmin')->willReturn(false);
+        $request = new Request();
+        $request->headers->set(AccessGuard::API_KEY_HEADER, 'a-valid-api-key-of-16-chars-or-more');
+        $guard = new AccessGuard($session, 'a-valid-api-key-of-16-chars-or-more');
+
+        // test
+        $response = (new DashboardController(new InMemoryRunStore(), $guard, $this->twig(), true))->dashboardAction($request);
+
+        // verify
+        $this->assertSame(404, $response->getStatusCode());
+        $this->assertSame('', $response->getContent());
+    }
+
+    #[Test]
+    public function dashboardAction_logsARejectedRequest(): void
+    {
+        // prepare
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->once())->method('notice')->with('Health check dashboard request rejected.');
+
+        // test
+        $response = (new DashboardController(new InMemoryRunStore(), $this->guard(false), $this->twig(), true, $logger))->dashboardAction(new Request());
+
+        // verify
+        $this->assertSame(404, $response->getStatusCode());
     }
 
     private function guard(bool $granted): AccessGuard

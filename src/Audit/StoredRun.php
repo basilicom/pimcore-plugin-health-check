@@ -13,23 +13,33 @@ declare(strict_types=1);
 
 namespace Basilicom\PimcorePluginHealthCheck\Audit;
 
+use Basilicom\PimcorePluginHealthCheck\Exception\AbstractHealthCheckException;
 use Basilicom\PimcorePluginHealthCheck\Services\CheckResult;
 use Basilicom\PimcorePluginHealthCheck\Severity;
 use DateTimeImmutable;
 use DateTimeInterface;
 
 /**
- * One completed audit run as the dashboard and the API see it. Exceptions are folded into the
- * message when a run is stored - a Throwable does not survive JSON, and the reason is what matters.
+ * One completed audit run as the dashboard and the API see it. A Throwable does not survive JSON, so
+ * a failure is stored as its message: a health check exception's, which is written for people, or
+ * only the class of any other exception, whose message may carry a DSN or a server path.
  */
 final readonly class StoredRun
 {
+    /** Older than this, a run is stale: the API computes a new one, the dashboard points it out. */
+    public const int MAX_AGE_SECONDS = 86400;
+
     /** @param list<CheckResult> $results */
     public function __construct(
         public DateTimeImmutable $generatedAt,
         public array $results,
         public int $durationMs = 0,
     ) {
+    }
+
+    public function isOlderThan(int $seconds): bool
+    {
+        return $this->generatedAt <= new DateTimeImmutable(sprintf('-%d seconds', $seconds));
     }
 
     /** Ok and Skipped/NotAvailable are not problems; the worst of the rest wins. */
@@ -93,11 +103,20 @@ final readonly class StoredRun
                 'identifier'  => $result->identifier(),
                 'label'       => $result->label(),
                 'status'      => $result->severity->key(),
-                'message'     => $result->reason(),
+                'message'     => self::storedMessage($result),
                 'data'        => $result->data,
                 'duration_ms' => $result->durationMs,
             ], $this->results),
         ];
+    }
+
+    private static function storedMessage(CheckResult $result): string
+    {
+        if ($result->failure === null || $result->failure instanceof AbstractHealthCheckException) {
+            return $result->reason();
+        }
+
+        return sprintf('Check could not run: %s', (new \ReflectionClass($result->failure))->getShortName());
     }
 
     /** @param array<string, mixed> $data as produced by toArray() */

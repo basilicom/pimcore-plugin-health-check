@@ -24,6 +24,19 @@ use Throwable;
  */
 abstract readonly class AbstractComposerCheck extends AbstractReportingCheck
 {
+    /**
+     * What composer needs to find PHP, its configuration, its credentials and the network. Every other
+     * variable of the PHP process - application secrets among them - stays out of the child process.
+     */
+    private const array INHERITED_ENVIRONMENT = [
+        'PATH', 'HOME', 'TMPDIR',
+        'COMPOSER_HOME', 'COMPOSER_CACHE_DIR', 'COMPOSER_AUTH',
+        'HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy',
+        'SSL_CERT_FILE', 'SSL_CERT_DIR',
+        'PHPRC', 'PHP_INI_SCAN_DIR',
+        'XDG_CONFIG_HOME', 'XDG_CACHE_HOME',
+    ];
+
     public function __construct(
         bool $enabled,
         private string $binary,
@@ -41,10 +54,11 @@ abstract readonly class AbstractComposerCheck extends AbstractReportingCheck
     protected function composer(array $arguments): array
     {
         try {
+            // plugins and scripts are project code; an inventory check runs neither
             $process = new Process(
-                [$this->binary, ...$arguments, '--no-interaction'],
+                [$this->binary, ...$arguments, '--no-plugins', '--no-scripts', '--no-interaction'],
                 $this->workingDirectory,
-                ['COMPOSER_NO_INTERACTION' => '1'],
+                ['COMPOSER_NO_INTERACTION' => '1'] + self::childEnvironment(PHP_SAPI),
                 null,
                 (float)$this->timeoutSeconds
             );
@@ -62,6 +76,20 @@ abstract readonly class AbstractComposerCheck extends AbstractReportingCheck
         }
 
         return [$decoded, ''];
+    }
+
+    /**
+     * Process passes on the environment of the PHP process and drops a variable set to false. Outside
+     * the CLI, HTTP_PROXY comes from the request, not from the host, so it is dropped there as well.
+     *
+     * @return array<string, false>
+     */
+    protected static function childEnvironment(string $sapi): array
+    {
+        $inherited = array_keys(getenv() + $_ENV + array_filter($_SERVER, 'is_string'));
+        $kept      = $sapi === 'cli' ? self::INHERITED_ENVIRONMENT : array_diff(self::INHERITED_ENVIRONMENT, ['HTTP_PROXY']);
+
+        return array_fill_keys(array_diff($inherited, $kept), false);
     }
 
     private static function firstLine(string $output): ?string

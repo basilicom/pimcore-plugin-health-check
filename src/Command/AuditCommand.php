@@ -13,12 +13,9 @@ declare(strict_types=1);
 
 namespace Basilicom\PimcorePluginHealthCheck\Command;
 
-use Basilicom\PimcorePluginHealthCheck\Audit\RunStoreInterface;
-use Basilicom\PimcorePluginHealthCheck\Audit\StoredRun;
+use Basilicom\PimcorePluginHealthCheck\Audit\AuditRunner;
 use Basilicom\PimcorePluginHealthCheck\Services\CheckResult;
-use Basilicom\PimcorePluginHealthCheck\Services\HealthCheckService;
 use Basilicom\PimcorePluginHealthCheck\Severity;
-use DateTimeImmutable;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
@@ -28,8 +25,8 @@ use Symfony\Component\Console\Style\SymfonyStyle;
 
 /**
  * Runs the core checks and the audit checks, stores the combined result for the dashboard and
- * the API, and exits non-zero on a failure. Meant for cron; the inventory checks shell out to
- * composer and size directories, which is nothing a page view should trigger.
+ * the API, and exits non-zero on a failure. Pimcore's maintenance job keeps the run current; this
+ * command is for a run on demand or a cron schedule more frequent than hourly.
  */
 #[AsCommand(
     name: 'basilicom:health-check:audit',
@@ -38,9 +35,7 @@ use Symfony\Component\Console\Style\SymfonyStyle;
 final class AuditCommand extends Command
 {
     public function __construct(
-        private readonly HealthCheckService $coreService,
-        private readonly HealthCheckService $auditService,
-        private readonly RunStoreInterface $runStore,
+        private readonly AuditRunner $auditRunner,
     ) {
         parent::__construct();
     }
@@ -63,13 +58,7 @@ final class AuditCommand extends Command
             return Command::INVALID;
         }
 
-        $start   = hrtime(true);
-        $results = [...$this->coreService->run(), ...$this->auditService->run()];
-        $run     = new StoredRun(new DateTimeImmutable(), $results, intdiv(hrtime(true) - $start, 1_000_000));
-
-        if (!$input->getOption('no-store')) {
-            $this->runStore->save($run);
-        }
+        $run = $input->getOption('no-store') ? $this->auditRunner->run() : $this->auditRunner->runAndStore();
 
         if ($format === 'json') {
             $output->writeln((string)json_encode(
@@ -93,7 +82,7 @@ final class AuditCommand extends Command
                 },
                 $r->reason(),
                 $r->durationMs,
-            ], $results)
+            ], $run->results)
         );
 
         $summary = implode(', ', array_map(static fn (string $k, int $v): string => "$v $k", array_keys($run->summary()), $run->summary()));

@@ -14,6 +14,7 @@ declare(strict_types=1);
 namespace Basilicom\PimcorePluginHealthCheck\Tests\Unit\Audit;
 
 use Basilicom\PimcorePluginHealthCheck\Audit\StoredRun;
+use Basilicom\PimcorePluginHealthCheck\Exception\CacheNotWriteableException;
 use Basilicom\PimcorePluginHealthCheck\Services\CheckResult;
 use Basilicom\PimcorePluginHealthCheck\Severity;
 use DateTimeImmutable;
@@ -51,13 +52,13 @@ class StoredRunTest extends TestCase
     }
 
     #[Test]
-    public function toArrayAndFromArray_roundTripAndFoldTheExceptionIntoTheMessage(): void
+    public function toArrayAndFromArray_roundTripAndKeepOnlyTheClassOfAnUnexpectedException(): void
     {
         // prepare
         $generatedAt = new DateTimeImmutable('2026-09-23 10:00:00', new \DateTimeZone('Europe/Berlin'));
         $run         = new StoredRun($generatedAt, [
             new CheckResult('Foo\\PhpVersionCheck', Severity::Ok, null, 'Current PHP version is 8.3.1', ['cycle' => '8.3'], 'system:php_version', 'PHP Version', 5),
-            new CheckResult('Foo\\CacheCheck', Severity::Failure, new RuntimeException('cache is down'), '', [], null, null, 7),
+            new CheckResult('Foo\\CacheCheck', Severity::Failure, new RuntimeException('cache at /var/www/var/cache is down'), '', [], null, null, 7),
         ], 42);
 
         // test
@@ -72,9 +73,33 @@ class StoredRunTest extends TestCase
         $this->assertSame(['cycle' => '8.3'], $restored->results[0]->data);
         $this->assertSame(5, $restored->results[0]->durationMs);
         $this->assertSame(Severity::Failure, $restored->results[1]->severity);
-        $this->assertSame('cache is down', $restored->results[1]->reason());
+        $this->assertSame('Check could not run: RuntimeException', $restored->results[1]->reason());
         $this->assertNull($restored->results[1]->failure);
         $this->assertSame('core:cache', $restored->results[1]->identifier());
+    }
+
+    #[Test]
+    public function toArray_keepsTheMessageOfAHealthCheckException(): void
+    {
+        // prepare
+        $run = new StoredRun(new DateTimeImmutable(), [
+            new CheckResult('Foo\\CacheCheck', Severity::Failure, new CacheNotWriteableException('The cache pool cannot store a value.')),
+        ]);
+
+        // test / verify
+        $this->assertSame('The cache pool cannot store a value.', $run->toArray()['checks'][0]['message']);
+    }
+
+    #[Test]
+    public function isOlderThan_comparesTheAgeOfTheRun(): void
+    {
+        // prepare
+        $run = new StoredRun(new DateTimeImmutable('-2 hours'), []);
+
+        // test / verify
+        $this->assertTrue($run->isOlderThan(3600));
+        $this->assertFalse($run->isOlderThan(3 * 3600));
+        $this->assertSame(86400, StoredRun::MAX_AGE_SECONDS);
     }
 
     #[Test]

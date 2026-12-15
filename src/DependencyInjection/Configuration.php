@@ -13,6 +13,7 @@ declare(strict_types=1);
 
 namespace Basilicom\PimcorePluginHealthCheck\DependencyInjection;
 
+use Basilicom\PimcorePluginHealthCheck\Security\SharedSecret;
 use Symfony\Component\Config\Definition\Builder\ArrayNodeDefinition;
 use Symfony\Component\Config\Definition\Builder\NodeBuilder;
 use Symfony\Component\Config\Definition\Builder\ScalarNodeDefinition;
@@ -114,7 +115,7 @@ final class Configuration implements ConfigurationInterface
                 ->thenInvalid('failure_below_percent must not be higher than warning_below_percent.')
             ->end()
         ->end();
-        $checks->arrayNode('https_connection')->info('Warns when the request that runs the checks arrived over plain HTTP. Skipped on the CLI.')->canBeDisabled()->end();
+        $checks->arrayNode('https_connection')->info('Warns when the request that runs the checks arrived over plain HTTP. Skipped on the CLI.')->canBeEnabled()->end();
 
         // --- audit checks: run by basilicom:health-check:audit, shown on the dashboard ---
         $node = $checks->arrayNode('app_environment')->canBeDisabled()->children();
@@ -149,7 +150,11 @@ final class Configuration implements ConfigurationInterface
         $this->thresholds($checks->arrayNode('failed_messages')->info('Messages parked in a failure transport.')->canBeDisabled()->children(), 1, 50);
 
         $node = $checks->arrayNode('log_file_errors')->info('Error level lines in the log files, within the lookback window.')->canBeDisabled()->children();
-        $node->arrayNode('files')->scalarPrototype()->end()->defaultValue(['prod.log', 'php.log'])->end();
+        $node->arrayNode('files')
+            ->info('Relative to the Pimcore log directory. The default is where Pimcore\'s own Monolog configuration writes errors.')
+            ->scalarPrototype()->end()
+            ->defaultValue(['%kernel.environment%-error.log'])
+        ->end();
         $node->integerNode('lookback_hours')->min(1)->defaultValue(24)->end();
         $node->integerNode('max_bytes')->info('Only this many bytes from the end of each file are scanned.')->min(0)->defaultValue(5242880)->end();
         $this->thresholds($node, 10, 50);
@@ -218,8 +223,8 @@ final class Configuration implements ConfigurationInterface
             ->end()
             ->validate()
                 // '' is the placeholder Symfony validates a %env()% node against, never a real secret
-                ->ifTrue(static fn (mixed $value): bool => is_string($value) && $value !== '' && strlen($value) < 16)
-                ->thenInvalid(sprintf('The health check %s must be at least 16 characters long.', $what))
+                ->ifTrue(static fn (mixed $value): bool => is_string($value) && $value !== '' && strlen($value) < SharedSecret::MIN_LENGTH)
+                ->thenInvalid(sprintf('The health check %s must be at least %d characters long.', $what, SharedSecret::MIN_LENGTH))
             ->end()
         ->end();
     }

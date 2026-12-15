@@ -16,6 +16,7 @@ namespace Basilicom\PimcorePluginHealthCheck\Tests\Unit\Checks\Audit;
 use Basilicom\PimcorePluginHealthCheck\Checks\Audit\LogFileErrorsCheck;
 use Basilicom\PimcorePluginHealthCheck\Severity;
 use DateTimeImmutable;
+use DateTimeZone;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 
@@ -77,12 +78,115 @@ class LogFileErrorsCheckTest extends TestCase
     #[Test]
     public function inspect_reportsAMissingFileInTheDataWithoutFailing(): void
     {
+        // prepare
+        $recent = (new DateTimeImmutable('-1 hour'))->format('Y-m-d H:i:s');
+        $this->write('prod.log', ["[$recent] app.ERROR: Something broke"]);
+
         // test
         $report = $this->check()->inspect();
 
         // verify
         $this->assertSame(Severity::Ok, $report->severity);
-        $this->assertSame(['prod.log' => 'File not found or not readable', 'php.log' => 'File not found or not readable'], $report->data['files']);
+        $this->assertSame(['prod.log' => 1, 'php.log' => 'not written yet'], $report->data['files']);
+    }
+
+    #[Test]
+    public function inspect_isOkWhileNoErrorLogHasBeenWrittenYet(): void
+    {
+        // test
+        $report = $this->check()->inspect();
+
+        // verify
+        $this->assertSame(Severity::Ok, $report->severity);
+        $this->assertSame('No error log written yet.', $report->message);
+        $this->assertSame(0, $report->data['total_errors']);
+        $this->assertSame(['prod.log' => 'not written yet', 'php.log' => 'not written yet'], $report->data['files']);
+    }
+
+    #[Test]
+    public function inspect_isNotAvailableWithoutAReadableLogDirectory(): void
+    {
+        // prepare
+        $missing = new LogFileErrorsCheck(true, $this->logDir . '/missing', ['prod.log'], 24, 10, 50, 5242880);
+        chmod($this->logDir, 0o000);
+
+        // test
+        $unreadable = $this->check()->inspect();
+        chmod($this->logDir, 0o755);
+
+        // verify
+        $this->assertSame(Severity::NotAvailable, $missing->inspect()->severity);
+        $this->assertSame(Severity::NotAvailable, $unreadable->severity);
+    }
+
+    #[Test]
+    public function inspect_isNotAvailableForALogThatIsNotARegularFile(): void
+    {
+        // prepare: a log redirected to a stream, and a link that points nowhere
+        symlink('/dev/null', $this->logDir . '/prod.log');
+        symlink($this->logDir . '/gone.log', $this->logDir . '/php.log');
+
+        // test
+        $report = $this->check()->inspect();
+
+        // verify
+        $this->assertSame(Severity::NotAvailable, $report->severity);
+        $this->assertSame(['prod.log' => 'not a regular file', 'php.log' => 'not a regular file'], $report->data['files']);
+    }
+
+    #[Test]
+    public function inspect_isNotAvailableWhenTheLogDirectoryCannotBeEntered(): void
+    {
+        // prepare
+        chmod($this->logDir, 0o644);
+
+        // test
+        $report = $this->check()->inspect();
+        chmod($this->logDir, 0o755);
+
+        // verify
+        $this->assertSame(Severity::NotAvailable, $report->severity);
+    }
+
+    #[Test]
+    public function inspect_isNotAvailableWhenNoLogFileCanBeRead(): void
+    {
+        // prepare
+        $this->write('prod.log', ['[2026-11-23 10:00:00] app.ERROR: unreadable']);
+        chmod($this->logDir . '/prod.log', 0o000);
+
+        // test
+        $report = $this->check()->inspect();
+        chmod($this->logDir . '/prod.log', 0o644);
+
+        // verify
+        $this->assertSame(Severity::NotAvailable, $report->severity);
+        $this->assertSame(['prod.log' => 'not readable', 'php.log' => 'not written yet'], $report->data['files']);
+    }
+
+    #[Test]
+    public function inspect_countsPhpsOwnLogFormat(): void
+    {
+        // prepare
+        $utc    = (new DateTimeImmutable('-1 hour', new DateTimeZone('UTC')))->format('d-M-Y H:i:s');
+        $berlin = (new DateTimeImmutable('-1 hour', new DateTimeZone('Europe/Berlin')))->format('d-M-Y H:i:s');
+        $old    = (new DateTimeImmutable('-5 days', new DateTimeZone('UTC')))->format('d-M-Y H:i:s');
+        file_put_contents($this->logDir . '/php.log', implode("\r\n", [
+            "[$utc UTC] PHP Warning:  Undefined variable \$x in /app/src/Foo.php on line 3",
+            "[$berlin Europe/Berlin] PHP Fatal error:  Allowed memory size exhausted",
+            "[$old UTC] PHP Warning:  outside the window",
+            "[$utc UTC] PHP Notice:  not counted",
+        ]) . "\r\n");
+
+        // test / verify
+        $this->assertSame(2, $this->check()->inspect()->data['total_errors']);
+    }
+
+    #[Test]
+    public function label_namesNoFileBecauseTheFilesAreConfigurable(): void
+    {
+        // test / verify
+        $this->assertSame('Log File Errors', $this->check()->label());
     }
 
     #[Test]

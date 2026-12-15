@@ -84,12 +84,46 @@ final readonly class RobotsTxtCheck implements CheckInterface
         return array_values(array_filter(Config::getRobotsConfig(), static fn (string $content): bool => trim($content) !== ''));
     }
 
-    /** @throws RobotsTxtNotAvailableException */
+    /**
+     * Only the group for every crawler (`User-agent: *`) counts: shutting out single crawlers is a
+     * deliberate choice, not a closed domain. Groups follow RFC 9309 - consecutive user-agent lines
+     * open one, the next user-agent line after a rule opens the following one.
+     *
+     * @throws RobotsTxtNotAvailableException
+     */
     private function rejectFullDisallow(string $content): void
     {
+        $agents  = [];
+        $inRules = false;
+
         foreach (preg_split('/\R/', $content) ?: [] as $line) {
-            // robots.txt lines carry arbitrary spacing; strip all of it before comparing
-            if (strtolower((string)preg_replace('/\s+/', '', $line)) === 'disallow:/') {
+            // robots.txt lines carry arbitrary spacing and trailing comments; strip both before comparing
+            $line = strtolower((string)preg_replace('/\s+/', '', explode('#', $line, 2)[0]));
+
+            if ($line === '') {
+                continue;
+            }
+
+            [$field, $value] = array_pad(explode(':', $line, 2), 2, '');
+
+            if ($field === 'user-agent') {
+                if ($inRules) {
+                    $agents  = [];
+                    $inRules = false;
+                }
+                $agents[] = $value;
+
+                continue;
+            }
+
+            // a sitemap line stands outside the groups
+            if ($field === 'sitemap') {
+                continue;
+            }
+
+            $inRules = true;
+
+            if ($field === 'disallow' && $value === '/' && in_array('*', $agents, true)) {
                 throw new RobotsTxtNotAvailableException(
                     'robots.txt disallows the whole domain.',
                     severity: Severity::Warning

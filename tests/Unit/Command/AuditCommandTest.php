@@ -13,6 +13,7 @@ declare(strict_types=1);
 
 namespace Basilicom\PimcorePluginHealthCheck\Tests\Unit\Command;
 
+use Basilicom\PimcorePluginHealthCheck\Audit\AuditRunner;
 use Basilicom\PimcorePluginHealthCheck\Checks\Report;
 use Basilicom\PimcorePluginHealthCheck\Command\AuditCommand;
 use Basilicom\PimcorePluginHealthCheck\Services\HealthCheckService;
@@ -24,6 +25,8 @@ use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
+use Symfony\Component\Lock\LockFactory;
+use Symfony\Component\Lock\Store\InMemoryStore;
 
 class AuditCommandTest extends TestCase
 {
@@ -32,7 +35,7 @@ class AuditCommandTest extends TestCase
     {
         // prepare
         $store  = new InMemoryRunStore();
-        $tester = new CommandTester(new AuditCommand(
+        $tester = new CommandTester($this->command(
             new HealthCheckService([new FirstCheck()], 5000),
             new HealthCheckService([new ReportingFixtureCheck(static fn (): Report => Report::warning('meh', ['n' => 1]), true, 'audit:thing', 'A Thing')], 5000),
             $store
@@ -58,7 +61,7 @@ class AuditCommandTest extends TestCase
     {
         // prepare
         $store  = new InMemoryRunStore();
-        $tester = new CommandTester(new AuditCommand(new HealthCheckService([new FailingCheck('temp directory is not writeable')], 5000), new HealthCheckService([], 5000), $store));
+        $tester = new CommandTester($this->command(new HealthCheckService([new FailingCheck('temp directory is not writeable')], 5000), new HealthCheckService([], 5000), $store));
 
         // test
         $exitCode = $tester->execute([]);
@@ -75,7 +78,7 @@ class AuditCommandTest extends TestCase
     {
         // prepare
         $store  = new InMemoryRunStore();
-        $tester = new CommandTester(new AuditCommand(new HealthCheckService([new FirstCheck()], 5000), new HealthCheckService([], 5000), $store));
+        $tester = new CommandTester($this->command(new HealthCheckService([new FirstCheck()], 5000), new HealthCheckService([], 5000), $store));
 
         // test
         $exitCode = $tester->execute(['--format' => 'json', '--no-store' => true]);
@@ -93,9 +96,14 @@ class AuditCommandTest extends TestCase
     public function execute_rejectsAnUnknownFormat(): void
     {
         // prepare
-        $tester = new CommandTester(new AuditCommand(new HealthCheckService([], 5000), new HealthCheckService([], 5000), new InMemoryRunStore()));
+        $tester = new CommandTester($this->command(new HealthCheckService([], 5000), new HealthCheckService([], 5000), new InMemoryRunStore()));
 
         // test / verify
         $this->assertSame(Command::INVALID, $tester->execute(['--format' => 'xml']));
+    }
+
+    private function command(HealthCheckService $core, HealthCheckService $audit, InMemoryRunStore $store): AuditCommand
+    {
+        return new AuditCommand(new AuditRunner($core, $audit, $store, new LockFactory(new InMemoryStore()), 120000));
     }
 }

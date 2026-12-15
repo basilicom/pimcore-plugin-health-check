@@ -10,28 +10,32 @@ withholds, for people who are allowed to see it.
 - `GET /health-check`, the **System Health Status** page: one row per check with status label,
   name and message, coloured by result, a *Details* toggle for the measured values. Plain HTML with
   inline CSS, no external asset. Path via `dashboard.path`, off via `dashboard.enabled: false`.
-- `GET /health-check/api`, the same run as JSON with `status`, `healthy`, `summary` and one entry
-  per check; `?check=<identifier>` for a single one. Path via `dashboard.api_path`.
+- `GET /health-check/api`, the status and the numbers of every check as JSON with `status`,
+  `healthy` and `summary`; `?check=<identifier>` for a single one, which then also sets the verdict.
+  Path via `dashboard.api_path`.
 - `bin/console basilicom:health-check:audit`, which runs the core and the audit checks, stores the
-  result in Pimcore's settings store and exits non-zero on a failure. The dashboard and the API
-  read that stored run and **run no check themselves** - the inventory work (directory sizes,
-  table counts, `composer`, endoflife.date) happens from cron, not from a page view.
-- Access control for both routes: a logged in Pimcore **admin** (the admin flag, not any backend
-  user) or the `X-Health-Check-Api-Key` header. The key (`dashboard.api_key`, at least 16
-  characters, `hash_equals()`) is a separate secret from `token`, because it hands out the inventory
-  where the token only says healthy or not. It is never read from the query string. An unauthorised
-  request gets 404 with an empty body, like the monitoring endpoint.
+  result in Pimcore's settings store and exits non-zero on a failure. The dashboard reads that
+  stored run and **runs no check itself**.
+- The maintenance task `basilicom_health_check_audit` runs the audit from Pimcore's maintenance job,
+  at most once an hour; no cron job of its own is needed.
+- The API computes the run during the request when none is stored or the stored one is older than
+  a day.
+- Access control: the dashboard opens to a logged in Pimcore **admin** (the admin flag, not any
+  backend user, second factor completed), the API also to the `X-Health-Check-Api-Key` header. The
+  key (`dashboard.api_key`, at least 16 characters, also when read from an env var,
+  `hash_equals()`) is a separate secret from `token` and never read from the query string. An
+  unauthorised request gets 404 with an empty body, like the monitoring endpoint.
 - **36 audit checks** under `Checks\Audit\`, tagged `basilicom.health_check.audit`: the fifteen
   checks of instride/pimcore-monitor (app environment, PHP and MySQL/MariaDB version, Doctrine
   migrations, disk and hosting size, database and table size, Pimcore version, bundles, areabricks,
-  users, element count, maintenance age), the CS-990 checks (messenger count and age, `prod.log` /
-  `php.log` errors, application log errors, `composer audit`) and the PF-88 metrics that need no
+  users, element count, maintenance age), the CS-990 checks (messenger count and age, log file
+  errors, application log errors, `composer audit`) and the PF-88 metrics that need no
   external tool (composer outdated, failed messages, inactive admins, admins without 2FA, debug
   mode, versions table, largest tables, DataObject classes, objects per class, documents by type,
   stale and unpublished objects, assets storage, assets without metadata, asset types, custom
   templates, pages without SEO metadata).
-- `HttpsConnectionCheck` in the core group: warns when the request that runs the checks arrived
-  over plain HTTP, skipped on the CLI.
+- `HttpsConnectionCheck` in the core group, off by default: warns when the request that runs the
+  checks arrived over plain HTTP, skipped on the CLI.
 - **Dynamic version checks.** With no `version` configured, `php_version` and `mysql_version` grade
   against the release cycles on endoflife.date: critical past end of life, warning when a newer
   cycle is supported. Responses are cached for a day; a failed lookup is remembered for ten minutes
@@ -58,6 +62,12 @@ withholds, for people who are allowed to see it.
 - `HealthCheckService::run()` records the duration of every check and, for a reporting check, its
   message, data, identifier and label. Plain checks are unaffected.
 - `basilicom:health-check` prints `SKIPPED` and `N/A` rows for the two new severities.
+- A token that is empty at runtime closes the monitoring endpoint; one shorter than 16 characters is
+  logged at error level, at most once an hour.
+- `RobotsTxtCheck` warns about `Disallow: /` only in the `User-agent: *` group, not when it shuts
+  out single crawlers.
+- `/health-check-status` and `/health-check-live` answer a method other than GET or HEAD with the
+  empty 404 instead of 405.
 
 ### Notes
 
@@ -69,7 +79,7 @@ withholds, for people who are allowed to see it.
   excluded, so one dead message cannot keep the age red forever. `failed_messages` reports those
   separately.
 - The two composer checks are off by default; they need the `composer` binary and network access on
-  the host.
+  the host. They run composer without plugins and scripts and with a reduced environment.
 
 ## 2.0.0
 

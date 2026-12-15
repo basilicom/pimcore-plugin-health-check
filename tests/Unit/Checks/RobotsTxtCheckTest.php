@@ -52,7 +52,36 @@ class RobotsTxtCheckTest extends TestCase
             'CRLF line endings'   => ["User-agent: *\r\nDisallow: /\r\n"],
             'extra whitespace'    => ["User-agent: *\nDisallow:   /\n"],
             'no trailing newline' => ["User-agent: *\nDisallow: /"],
+            'shared group'        => ["User-agent: AhrefsBot\nUser-agent: *\nDisallow: /\n"],
+            'upper case, comment' => ["USER-AGENT: *\nDISALLOW: / # everything\n"],
+            'after a sitemap'     => ["User-agent: AhrefsBot\nDisallow: /\n\nSitemap: https://example.com/sitemap.xml\n\nUser-agent: *\nDisallow: /\n"],
         ];
+    }
+
+    public static function disallowsForSomeCrawlersOnlyProvider(): array
+    {
+        return [
+            'single crawler'        => ["User-agent: AhrefsBot\nDisallow: /\n\nUser-agent: *\nDisallow: /*?\n"],
+            'several crawlers'      => ["User-agent: AhrefsBot\nUser-agent: SemrushBot\nDisallow: /\n\nUser-agent: *\nAllow: /\n"],
+            'crawler after *'       => ["User-agent: *\nDisallow: /admin\n\nUser-agent: GPTBot\nDisallow: /\n"],
+            'rule before any agent' => ["Disallow: /\nUser-agent: *\nDisallow: /admin\n"],
+            'wildcard in a comment' => ["# User-agent: *\nUser-agent: AhrefsBot\nDisallow: /\n"],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('disallowsForSomeCrawlersOnlyProvider')]
+    public function check_ignoresAFullDisallowThatAppliesToSomeCrawlersOnly(string $content): void
+    {
+        // prepare
+        file_put_contents($this->webRoot . '/robots.txt', $content);
+        $check = new RobotsTxtCheck($this->webRoot, true);
+
+        // test
+        $check->check();
+
+        // verify
+        $this->addToAssertionCount(1);
     }
 
     #[Test]

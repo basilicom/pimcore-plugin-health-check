@@ -85,11 +85,27 @@ without relearning. A blue **Details** button unfolds the measured values and th
 row. The page is plain HTML with inline CSS - no JavaScript framework, no external asset, so it
 works behind a firewall.
 
-### Nothing runs on a page view
+### When the checks run
 
 The inventory is expensive: it sizes directories, counts tables, may shell out to `composer` and
-asks endoflife.date. None of that happens when someone opens the page. A console command runs the
-checks and stores the result in Pimcore's settings store; the dashboard and the API only read it:
+asks endoflife.date. The dashboard never triggers that. The checks run in an audit run, whose
+result is stored in Pimcore's settings store:
+
+* **Pimcore's maintenance job** runs it at most once an hour, as the maintenance task
+  `basilicom_health_check_audit`. No cron job of its own is needed, only Pimcore's usual
+  `pimcore:maintenance` cron and a worker consuming the `pimcore_maintenance` transport. The task
+  runs while `dashboard.enabled` is on (the default), on every installation, and costs an hourly
+  `du` over the project, asset and thumbnail directories plus the endoflife.date lookups: at most
+  once a day, or hourly while a lookup fails.
+* **The API** computes the run during the request when none is stored or the stored one is older
+  than a day, so it answers with current data even where the maintenance job does not run. That
+  request then takes as long as the audit (budget `audit.timeout_ms`, 120 s by default), within the
+  time limits of PHP and the web server. The maintenance task and the API each start at most one
+  attempt an hour, also when an attempt fails or a time limit cuts it short, and never run at the
+  same time; the console command takes no lock. Otherwise the API answers with the stored run at
+  once, and only `generated_at` shows its age; without a stored run it answers `status: na` until an
+  attempt succeeds.
+* **The console command**, on demand or from cron for a schedule more frequent than hourly:
 
 ```
 bin/console basilicom:health-check:audit            # run, store, print a table, exit 1 on a failure
@@ -97,13 +113,14 @@ bin/console basilicom:health-check:audit --format=json
 bin/console basilicom:health-check:audit --no-store  # look, do not touch the stored result
 ```
 
-Run it from cron - hourly is plenty for an inventory. The page shows when the stored run was
-generated. Until the first run it shows the command to type. The result lives in the database
-(`settings_store`, scope `pimcore_plugin_health_check`), so every node of a multi-server setup
-shows the same run and a cache clear does not empty the page.
+The page shows when the stored run was generated and points out a run older than a day, which
+means the maintenance job does not run it; the page itself never computes one. Until the first run
+it shows the command to type. The result lives in the database (`settings_store`, scope
+`pimcore_plugin_health_check`), so every node of a multi-server setup shows the same run and a cache
+clear does not empty the page.
 
-The audit command runs the **core checks** (the ones behind `/health-check-status`) as well, so the
-page has the whole picture, and a failing core check makes it exit non-zero exactly like
+An audit run includes the **core checks** (the ones behind `/health-check-status`) as well, so the
+page has the whole picture, and a failing core check makes the command exit non-zero exactly like
 `basilicom:health-check` does.
 
 ### Routes
@@ -111,7 +128,7 @@ page has the whole picture, and a failing core check makes it exit non-zero exac
 | Route | Content |
 |---|---|
 | `GET /health-check` | the dashboard |
-| `GET /health-check/api` | the same run as JSON; `?check=<identifier>` for a single check |
+| `GET /health-check/api` | status and counts of the same run as JSON; `?check=<identifier>` for a single check |
 
 Both paths are configurable (`dashboard.path`, `dashboard.api_path`), both can be switched off
 together (`dashboard.enabled: false`).
@@ -125,11 +142,9 @@ together (`dashboard.enabled: false`).
   "summary": {"ok": 38, "warning": 2, "critical": 1, "skipped": 1, "na": 1},
   "checks": [
     {
-      "check": "Basilicom\\PimcorePluginHealthCheck\\Checks\\Audit\\ApplicationLogErrorsCheck",
       "identifier": "logs:application_log_errors",
       "label": "Application Log Errors",
       "status": "critical",
-      "message": "Found 2379 errors in application logs in the last 24 hours.",
       "data": {"error_count": 2379, "lookback_hours": 24},
       "duration_ms": 12
     }
@@ -137,18 +152,27 @@ together (`dashboard.enabled: false`).
 }
 ```
 
+Each entry carries the status and the numbers among the measured values. Messages and the other
+values, which name users, paths and versions, stay on the dashboard. With `?check=`, `status`,
+`healthy` and `summary` describe the selected check only, so a monitor watching one check is not
+set off by another.
+
 An authorised request always answers 200 - the body carries the verdict, so a monitor evaluates
 `healthy` or `status`. The two exceptions: an unknown `?check=` answers 404 so a typo in a
-monitoring configuration cannot look healthy, and an unauthorised request answers **404 with an
-empty body**, exactly like the monitoring endpoint does.
+monitoring configuration cannot look healthy, and an unauthorised request, or one with a method
+other than GET or HEAD, answers **404 with an empty body**, exactly like the monitoring endpoint
+does. Both routes log a rejection at notice level on the `health_check` channel; with Pimcore's
+defaults only the channel handler shown above keeps those lines.
 
 ### Who may look
 
-Both routes show what the monitoring endpoint hides, so they are never public. A request gets in
-when it either
+Both routes show what the monitoring endpoint hides, so they are never public:
 
-* comes from a **logged in Pimcore admin** - the admin flag, not any backend user - or
-* carries the **API key** in the `X-Health-Check-Api-Key` header.
+* the **dashboard**, with every message and measured value, opens to a **logged in Pimcore admin**
+  only - the admin flag, not any backend user, with the second factor completed where one is
+  required;
+* the **API** opens to such an admin or to a request carrying the **API key** in the
+  `X-Health-Check-Api-Key` header.
 
 ```yaml
 pimcore_plugin_health_check:
@@ -157,9 +181,12 @@ pimcore_plugin_health_check:
 ```
 
 The key is a separate secret from `token` on purpose: the token only answers "healthy or not", the
-key hands out the inventory. It is at least 16 characters, compared with `hash_equals()`, and it
-is **not** accepted as a query parameter - query strings end up in access logs, proxy logs and
-browser history. Without a key configured only the admin session opens the page.
+key hands out the state of every check. It is at least 16 characters, compared with `hash_equals()`,
+and it is **not** accepted as a query parameter - query strings end up in access logs, proxy logs
+and browser history. Without a key configured only the admin session opens the API. A key that turns
+out empty or shorter at runtime, such as an empty env var, grants no access; a request presenting
+the header then logs an error, at most once an hour. An env var that is not set at all
+makes `%env()%` fail, and the request answers 500 - for the token as well.
 
 ### Audit checks
 
@@ -209,9 +236,18 @@ application logger bundle may not be installed, `du` may not finish inside
 `audit.directory_size_timeout_s`, composer may be absent, endoflife.date may be unreachable.
 None of those is a fault of the system being checked.
 
+`log_file_errors` reads `%kernel.environment%-error.log` by default, where Pimcore's own Monolog
+configuration writes errors, and recognises Monolog's and PHP's line format. Monolog creates the
+file with its first error, so a missing file is ok ("No error log written yet."). A log directory or
+file that cannot be read, a link to a stream such as stderr included, is `n/a`.
+
 The two composer checks are off by default because they need the `composer` binary and network
-access on the host. The endoflife.date lookups are on, cached for a day, and a failed lookup is
-remembered for ten minutes so an offline host does not pay the timeout on every run
+access on the host. They run composer with `--no-plugins --no-scripts` and pass on only the
+environment composer needs: `PATH`, `HOME`, `TMPDIR`, the `COMPOSER_HOME`, `COMPOSER_CACHE_DIR` and
+`COMPOSER_AUTH` settings, proxy and CA certificate variables (`HTTP_PROXY` only on the command
+line, where it is not a request header), `PHPRC`, `PHP_INI_SCAN_DIR` and the XDG config and cache
+directories. The endoflife.date lookups are on, cached for a day, and a failed lookup is remembered
+for ten minutes so an offline host does not pay the timeout on every run
 (`external_lookups`).
 
 ```yaml
@@ -266,11 +302,13 @@ final readonly class ImportQueueCheck extends AbstractReportingCheck
 }
 ```
 
-`examine()` may throw; `inspect()` turns it into a `critical` row naming the exception class but
-not its message. Anything that is not the system's fault - a missing table, an offline service -
-should be `Report::notAvailable()`, and a check that has nothing to examine in this run,
-`Report::skipped()`. Both leave the verdict untouched. The same class also works as a core check
-under `basilicom.health_check`: `check(): void` throws for a warning or failure and passes otherwise.
+`examine()` may throw; `inspect()` turns it into a `critical` row naming the exception class but not
+its message. The stored run treats an unexpected exception from a plain core check the same way; the
+monitoring endpoint's log keeps its message. Anything that is not the system's fault - a missing
+table, an offline service - should be `Report::notAvailable()`, and a check that has nothing to
+examine in this run, `Report::skipped()`. Both leave the verdict untouched. The same class also
+works as a core check under `basilicom.health_check`: `check(): void` throws for a warning or
+failure and passes otherwise.
 
 ## Motivation
 
@@ -308,8 +346,11 @@ pimcore_plugin_health_check:
     token: '%env(HEALTH_CHECK_TOKEN)%'
 ```
 
-The token must be at least 16 characters. That is enforced on a literal value only - a token read
-from an env var is not visible while the container is built, so keep the length in mind there.
+The token must be at least 16 characters. A literal value is checked when the container is built,
+a value from an env var on every request: an empty one closes the endpoint to every caller, a
+shorter one still opens it. Both are logged at error level, at most once an hour. The hour is kept
+in `cache.app`, which Pimcore points at its own cache unless the project configures it otherwise:
+servers that share that cache share the hour.
 Generate one with `openssl rand -hex 24` and keep it in the environment, not in a committed file.
 
 Callers then pass it either as a header, which is preferred because query strings end up in access
@@ -326,7 +367,8 @@ https://example.com/health-check-status?token=<token>
 ```
 
 A request without the token, or with the wrong one, gets **404 with an empty body** — the same
-answer as an unknown route, so a scanner cannot even confirm the endpoint exists. The rejection is
+answer as an unknown route, so a scanner cannot even confirm the endpoint exists. So does any
+method other than GET or HEAD. The rejection is
 logged at notice level, which is where to look when a monitor suddenly reports 404. The token is
 compared with `hash_equals()` and checked before any check runs, so an unauthorised caller never
 makes the server touch the database.
@@ -346,8 +388,8 @@ makes the server touch the database.
 | `FilesystemCheck` | Pimcore's temporary directory is not writeable | failure | `filesystem` | on |
 | `AssetStorageCheck` | the Pimcore asset storage cannot store and return a probe | failure | `asset_storage` | off |
 | `CacheCheck` | the Pimcore cache pool cannot store and return a value | failure | `cache` | on |
-| `RobotsTxtCheck` | no `robots.txt` is served at all, or the one served contains `Disallow: /` (warning); a file in the web root is unreadable (failure) | warning, then failure | `robots_txt` | on |
-| `HttpsConnectionCheck` | the request that runs the checks arrived over plain HTTP (warning); skipped on the CLI | warning | `https_connection` | on |
+| `RobotsTxtCheck` | no `robots.txt` is served at all, or the one served contains `Disallow: /` for `User-agent: *` (warning); a file in the web root is unreadable (failure) | warning, then failure | `robots_txt` | on |
+| `HttpsConnectionCheck` | the request that runs the checks arrived over plain HTTP (warning); skipped on the CLI | warning | `https_connection` | off |
 
 Checks run in the order listed. The cheap local ones come first on purpose: a hung dependency
 further down must not eat the timeout budget before the free diagnostics have run.
@@ -409,11 +451,22 @@ matching the `check_result_critical` label users know from instride/pimcore-moni
 
 ## Upgrading
 
-2.1 is additive: the monitoring endpoint, its body, the token and every 2.0 config key are
-unchanged. New are the dashboard, the API, the audit command and 37 checks, all documented above.
-`CheckResult` gained optional `message`, `data`, `identifier`, `label` and `durationMs`;
-`Severity` gained `Skipped` and `NotAvailable` - code that `match`es on it exhaustively needs two
-more arms.
+2.1 keeps every 2.0 config key and the body of the monitoring endpoint. What a 2.0 installation
+notices:
+
+* New are the routes `/health-check` and `/health-check/api`, the audit command and 37 checks, all
+  documented above.
+* Pimcore's maintenance job runs the audit hourly as the task `basilicom_health_check_audit`,
+  without opt-in; what that costs is under *When the checks run*. `dashboard.enabled: false`
+  switches it off, together with the dashboard and the API.
+* A token that is empty at runtime, such as an empty env var, closes the monitoring endpoint to
+  every caller; a shorter one still opens it. Both log an error, see *Securing the endpoint*. The
+  token is trimmed before it is compared.
+* A method other than GET or HEAD gets the empty 404 instead of 405.
+* `robots_txt` warns about `Disallow: /` only in the `User-agent: *` group.
+
+`CheckResult` gained optional `message`, `data`, `identifier`, `label` and `durationMs`; `Severity`
+gained `Skipped` and `NotAvailable` - code that `match`es on it exhaustively needs two more arms.
 
 ### From 1.x
 

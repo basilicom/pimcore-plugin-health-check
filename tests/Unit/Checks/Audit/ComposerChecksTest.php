@@ -13,8 +13,10 @@ declare(strict_types=1);
 
 namespace Basilicom\PimcorePluginHealthCheck\Tests\Unit\Checks\Audit;
 
+use Basilicom\PimcorePluginHealthCheck\Checks\Audit\AbstractComposerCheck;
 use Basilicom\PimcorePluginHealthCheck\Checks\Audit\ComposerAuditCheck;
 use Basilicom\PimcorePluginHealthCheck\Checks\Audit\ComposerOutdatedCheck;
+use Basilicom\PimcorePluginHealthCheck\Checks\Report;
 use Basilicom\PimcorePluginHealthCheck\Severity;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
@@ -98,6 +100,86 @@ class ComposerChecksTest extends TestCase
         $this->assertSame(Severity::Warning, $report->severity);
         $this->assertSame('2 direct composer dependencies are outdated.', $report->message);
         $this->assertSame(['a/b', 'c/d'], $report->data['packages']);
+    }
+
+    #[Test]
+    public function composer_runsWithoutPluginsScriptsOrTheInheritedEnvironment(): void
+    {
+        // prepare
+        $binary = $this->stub("php -r 'echo json_encode([\"args\" => array_slice(\$argv, 1), \"env\" => getenv()]);' -- \"\$@\"");
+        $check  = $this->probe($binary);
+        putenv('HEALTH_CHECK_TEST_SECRET=from-getenv');
+        $_ENV['HEALTH_CHECK_TEST_ENV']       = 'from-env';
+        $_SERVER['HEALTH_CHECK_TEST_SERVER'] = 'from-server';
+
+        try {
+            // test
+            [$output, $reason] = $check->call();
+        } finally {
+            putenv('HEALTH_CHECK_TEST_SECRET');
+            unset($_ENV['HEALTH_CHECK_TEST_ENV'], $_SERVER['HEALTH_CHECK_TEST_SERVER']);
+        }
+
+        // verify
+        $this->assertSame('', $reason);
+        $this->assertSame(['audit', '--format=json', '--no-plugins', '--no-scripts', '--no-interaction'], $output['args']);
+        $this->assertArrayHasKey('PATH', $output['env']);
+        $this->assertSame('1', $output['env']['COMPOSER_NO_INTERACTION']);
+        $this->assertArrayNotHasKey('HEALTH_CHECK_TEST_SECRET', $output['env']);
+        $this->assertArrayNotHasKey('HEALTH_CHECK_TEST_ENV', $output['env']);
+        $this->assertArrayNotHasKey('HEALTH_CHECK_TEST_SERVER', $output['env']);
+    }
+
+    #[Test]
+    public function composer_passesHttpProxyOnOnlyOnTheCommandLine(): void
+    {
+        // prepare
+        $check                 = $this->probe('/nonexistent/composer');
+        $_SERVER['HTTP_PROXY'] = 'http://proxy.example:3128';
+
+        try {
+            // test
+            $cli = $check->environmentFor('cli');
+            $web = $check->environmentFor('fpm-fcgi');
+        } finally {
+            unset($_SERVER['HTTP_PROXY']);
+        }
+
+        // verify
+        $this->assertArrayNotHasKey('HTTP_PROXY', $cli);
+        $this->assertFalse($web['HTTP_PROXY']);
+    }
+
+    private function probe(string $binary): AbstractComposerCheck
+    {
+        return new readonly class (true, $binary, sys_get_temp_dir(), 5) extends AbstractComposerCheck {
+            public function identifier(): string
+            {
+                return 'test:composer';
+            }
+
+            public function label(): string
+            {
+                return 'Composer';
+            }
+
+            /** @return array{0: array<string, mixed>|null, 1: string} */
+            public function call(): array
+            {
+                return $this->composer(['audit', '--format=json']);
+            }
+
+            /** @return array<string, false> */
+            public function environmentFor(string $sapi): array
+            {
+                return self::childEnvironment($sapi);
+            }
+
+            protected function examine(): Report
+            {
+                return Report::ok('');
+            }
+        };
     }
 
     private function stubJson(string $json, int $exitCode = 0): string
